@@ -3,7 +3,7 @@ import {
     getAudioNode, getCurrentTime, getDuration, applyLocalVolume, getVolumeIcon,
     updateVolumeSliderFill, getPlaybackOrder, getNextSoundFromOrder, getPrevSoundFromOrder,
     safeUpdate, getDisplayName,
-    cancelGainRamps, getCoreFadeDuration, isCoreFadeActive, applyLocalVolumeRamped,
+    cancelGainRamps,
     previewSound, stopPreview, isPreviewing, stopAllPreviews,
     getNormalizationGain,
     analyzePlaylist, setNormalizationGains, clearNormalization, invalidateNormGains, NORM_SETTING,
@@ -37,7 +37,6 @@ class EarState {
     playHistory          = [];          // [{playlistId, soundId}]
     showRemaining        = false;
     _pendingDelete       = new Map();   // soundId → setTimeout id (lazy destroy)
-    fadeHolds            = new Map();   // soundId → expiry ms while EAR owns a fade-in ramp
     plHeaders            = new Map();   // playlistId → group header refs {root, icon, slider, text}
     collapsedPls         = new Set();   // playlistIds collapsed in the player (session-scoped)
 
@@ -130,13 +129,16 @@ class EarState {
         if (!pl) return;
         for (const ps of pl.sounds) {
             if (!ps.playing && !ps.sound) continue;
-            // Don't stomp on Foundry's end-of-track fade-out ramp (#4)
-            if (isCoreFadeActive(ps)) continue;
+            // User intent wins over any running fade; the end fade is
+            // re-anchored afterwards so the track still fades out at its end.
+            const wasArmed = endFadeArmed.delete(ps.id);
+            cancelFade(ps.id);
             const gain = getNormalizationGain(ps);
             // Cancel any scheduled ramp (e.g. Foundry's 500ms fade to server
             // volume) so the playlist slider takes effect immediately.
             cancelGainRamps(ps);
-            applyLocalVolume(ps, clampRatio(vol * S.getTrackVolume(ps.id) * gain));
+            applyLocalVolume(ps, clampRatio(vol * getDocVolume(ps) * S.getTrackVolume(ps.id) * gain));
+            if (wasArmed) rearmEndFade(ps);
         }
     }
 
@@ -232,10 +234,103 @@ class EarState {
 
 const S = new EarState();
 
+// Document-configured track volume (ps.volume) — the loudness pre-configured
+// on the PlaylistSound. Its own multiplier stage in the chain, applied for
+// every client regardless of local mixing.
+function getDocVolume(ps) {
+    return clampRatio(ps?.volume ?? 1);
+}
+
+// ── Smooth track edges (fade-in / fade-out) ─────────────────────────────────
+// Every playlist track fades in at its start and fades out before its end
+// (natural end or stop). A "fade window" is registered per sound for the
+// duration of a ramp: while it is open, EAR's volume enforcement (live tick,
+// update hooks, health check) keeps its hands off the gainNode, since any
+// cancelGainRamps + write would kill the audible ramp.
+const SETTING_FADE_DURATION = "fadeDuration";
+const DEFAULT_FADE_MS = 1500;
+const FADE_WINDOW_MARGIN = 300; // keep enforcement quiet a bit past ramp end
+
+let _fadeCache;                    // cached setting — tick is a hot path
+const fadeWindows = new Map();     // soundId → window expiry (Date.now() based)
+const endFadeArmed = new Set();    // soundIds with a scheduled natural-end fade
+
+function getFadeDuration() {
+    if (_fadeCache === undefined) {
+        try { _fadeCache = Math.max(0, Number(game.settings.get(MODULE_ID, SETTING_FADE_DURATION)) || 0); }
+        catch (_) { _fadeCache = DEFAULT_FADE_MS; }
+    }
+    return _fadeCache;
+}
+
+function markFade(sId, ms) {
+    fadeWindows.set(sId, Date.now() + ms + FADE_WINDOW_MARGIN);
+}
+
+function cancelFade(sId) {
+    fadeWindows.delete(sId);
+}
+
+// Remaining fade window in ms; 0 = no active fade. Expired windows self-clean.
+function fadeRemainingMs(sId) {
+    const until = fadeWindows.get(sId);
+    if (until === undefined) return 0;
+    const remain = until - Date.now();
+    if (remain <= 0) {
+        fadeWindows.delete(sId);
+        return 0;
+    }
+    return remain;
+}
+
+// Is the sound's natural-end fade ramp running right now? Derived from the
+// playback position — no timers, immune to background-tab throttling.
+function isEndFadingNow(ps) {
+    if (!endFadeArmed.has(ps.id)) return false;
+    try {
+        const s = ps.sound;
+        if (!s?.playing || !Number.isFinite(s.duration)) return false;
+        const remainMs = (s.duration - (Number(s.currentTime) || 0)) * 1000;
+        return remainMs <= getFadeDuration() + FADE_WINDOW_MARGIN;
+    } catch (_) { return false; }
+}
+
+// Anchor the natural-end fade directly on the audio clock: at (end - fadeMs)
+// the gain snaps to the current effective volume and ramps to silence. The
+// automation survives background throttling and keeps running without any JS.
+function scheduleEndFade(ps, fadeMs) {
+    try {
+        if (fadeMs <= 0) return;
+        const s = ps.sound;
+        if (!s?.gainNode || !s.playing) return;
+        const ctx = s.context || s._context;
+        if (!ctx) return;
+        const durMs = Number(s.duration);
+        if (!Number.isFinite(durMs) || durMs <= 0) return;
+        const offsetMs = Math.max(0, Number(s.currentTime) || 0) * 1000;
+        const startInMs = durMs - offsetMs - fadeMs;
+        if (startInMs <= 0) return; // too little left to fit a fade — play out
+        const t0 = ctx.currentTime + startInMs / 1000;
+        const g = s.gainNode.gain;
+        g.setValueAtTime(earEffectiveVolume(ps), t0);
+        g.linearRampToValueAtTime(0.0001, t0 + fadeMs / 1000);
+        endFadeArmed.add(ps.id);
+    } catch (_) {}
+}
+
+// Re-anchor the end fade after something legitimately rewrote the gainNode
+// (volume change, drift correction) — the automation carries its own anchor
+// value, so it must be rebuilt or the track would snap to the stale volume.
+function rearmEndFade(ps) {
+    endFadeArmed.delete(ps.id);
+    scheduleEndFade(ps, getFadeDuration());
+}
+
 // ── VolumeController ────────────────────────────────────────────────────────
 // Single owner of volume semantics. Effective loudness is a chain:
-//   core global channel × playlist volume (EAR, client) × track volume (LOCAL
-//   client setting) × normalization. NOTHING here writes ps.volume — that is a
+//   core global channel × playlist volume (EAR, client) × document track
+//   volume (ps.volume — the loudness pre-configured on the sound) × local
+//   track override × normalization. Nothing here writes ps.volume — that is a
 //   server-side document field shared by all clients; per-track mixing must
 //   stay local to the user who tuned it.
 class VolumeController {
@@ -246,10 +341,14 @@ class VolumeController {
     setTrackVolumeLive(ps, v) {
         v = clampRatio(v);
         S.trackVolumes[ps.id] = v;
-        // User intent wins: kill any scheduled automation before writing.
+        // User intent wins: kill any scheduled automation and any fade window
+        // before writing; the end fade is re-anchored below.
+        const wasArmed = endFadeArmed.delete(ps.id);
+        cancelFade(ps.id);
         cancelGainRamps(ps);
-        const eff = clampRatio(S.getPlaylistVolume(ps.parent?.id) * v * getNormalizationGain(ps));
+        const eff = clampRatio(S.getPlaylistVolume(ps.parent?.id) * getDocVolume(ps) * v * getNormalizationGain(ps));
         applyLocalVolume(ps, eff);
+        if (wasArmed) rearmEndFade(ps);
     }
 
     // Persist locally: immediate apply + debounced client-setting write.
@@ -306,7 +405,6 @@ class EarPlayerWidget {
     #updating     = false;
     #prevTimeVal  = -1;
     #lastAudioCheck = 0;
-    #updateTimer  = null;
     #volHoldUntil = 0;   // timestamp: skip gain enforcement until doc catches up
 
     // Cached states to avoid redundant DOM writes
@@ -325,7 +423,11 @@ class EarPlayerWidget {
         this.#docAbort = new AbortController();
         this._buildDOM(ps, pl, duration);
         this._wireEvents(ps, pl);
-        this._startLiveUpdate();
+        // Первая отрисовка сразу, дальше — общий для всех виджетов тикер:
+        // у каждого виджета свой вечный цикл setTimeout (в т.ч. на паузе)
+        // был заметным фоновым потреблением CPU.
+        this.tickLive();
+        ensureLiveTicker();
     }
 
     // Public API ──────────────────────────────────────────────────────
@@ -375,8 +477,6 @@ class EarPlayerWidget {
         if (this.#seekOnUp)   document.removeEventListener("pointerup",   this.#seekOnUp,   true);
         this.#seekOnMove = null;
         this.#seekOnUp   = null;
-        clearTimeout(this.#updateTimer);
-        this.#updateTimer = null;
         if (this.#wrapper?.parentNode) this.#wrapper.remove();
     }
 
@@ -388,12 +488,9 @@ class EarPlayerWidget {
         this.#state.playlistVolumes[this.#playlistId] = plVolume;
         const initSlider = this._getSliderValue(ps);
         // Apply the full effective volume (playlist × track × normalization),
-        // regardless of what the slider controls — unless Foundry's end-of-track
-        // fade-out is running, which must be left alone (#4).
-        if (!isCoreFadeActive(ps)) {
-            const eff = clampRatio(plVolume * S.getTrackVolume(this.#soundId) * getNormalizationGain(ps));
-            applyLocalVolume(ps, eff);
-        }
+        // regardless of what the slider controls.
+        const eff = clampRatio(plVolume * getDocVolume(ps) * S.getTrackVolume(ps.id) * getNormalizationGain(ps));
+        applyLocalVolume(ps, eff);
 
         // Root + data attrs
         const player = document.createElement("div");
@@ -726,19 +823,14 @@ class EarPlayerWidget {
         setTooltip(this.#volIcon, game.i18n.localize(muteKey));
     }
 
-    // ── Live update loop ────────────────────────────────────────────────
-    _startLiveUpdate() {
-        const tick = () => {
-            if (!S.controls.has(this.#soundId)) {
-                this.#updateTimer = setTimeout(tick, 150);
-                return;
-            }
-
+    // ── Live update ─────────────────────────────────────────────────────
+    // Один тик обновления виджета. Вызывается общим тикером (ensureLiveTicker)
+    // каждые 150 мс, пока трек играет. Возвращает true, если требуются
+    // дальнейшие тики: только играющий трек; паузу достаточно перерисовать
+    // один раз, возобновление тиков произойдёт по хуку updatePlaylistSound.
+    tickLive() {
             const ps = game.playlists.get(this.#playlistId)?.sounds.get(this.#soundId);
-            if (!ps) {
-                this.#updateTimer = setTimeout(tick, 150);
-                return;
-            }
+            if (!ps) return false;
             const pl = game.playlists.get(this.#playlistId);
             const dur = getDuration(ps, 0);
 
@@ -757,17 +849,16 @@ class EarPlayerWidget {
             this.updateName(getDisplayName(ps));
 
             // Volume enforcement (defense against Foundry resetting gainNode).
-            // Skipped while the user is adjusting this track's volume or
-            // shortly after: Foundry's sync can momentarily rewrite the
-            // gainNode, and re-asserting mid-adjustment audibly jumps.
-            // Skipped during Foundry's end-of-track fade-out: killing that
-            // ramp made tracks end without their fade (#4). Also held while
-            // EAR's own fade-in ramp is still running.
+            // Skipped while the user is adjusting this track's volume,
+            // shortly after, or while a fade ramp is running: Foundry's sync
+            // can momentarily rewrite the gainNode, and re-asserting (which
+            // cancels scheduled automation) mid-adjustment or mid-fade
+            // audibly jumps or kills the fade.
             if (!this.#volDragging && !S.wheelActive && Date.now() >= this.#volHoldUntil
-                && !isCoreFadeActive(ps) && Date.now() >= (S.fadeHolds.get(this.#soundId) || 0)) {
+                    && fadeRemainingMs(ps.id) === 0 && !isEndFadingNow(ps)) {
                 const curPlVol = S.getPlaylistVolume(this.#playlistId);
                 const normGain = getNormalizationGain(ps);
-                const effective = clampRatio(curPlVol * S.getTrackVolume(this.#soundId) * normGain);
+                const effective = clampRatio(curPlVol * getDocVolume(ps) * S.getTrackVolume(ps.id) * normGain);
                 // Write only on a real deviation: re-asserting the same
                 // value every tick is wasted work and can click. Cancel any
                 // scheduled ramp first (Foundry schedules 500ms fades to
@@ -778,6 +869,8 @@ class EarPlayerWidget {
                     if (!(typeof cur === "number" && Math.abs(cur - effective) < 0.003)) {
                         cancelGainRamps(ps);
                         applyLocalVolume(ps, effective);
+                        // The write cancelled the end-fade automation — re-anchor it.
+                        if (endFadeArmed.has(ps.id)) rearmEndFade(ps);
                     }
                 } catch (_) {
                     applyLocalVolume(ps, effective);
@@ -818,12 +911,13 @@ class EarPlayerWidget {
                                 if (ctx?.state === "suspended") { ctx.resume().catch(() => {}); log.debug("Resumed AudioContext", this.#soundId); }
                                 const node = getAudioNode(ps);
                                 if (node?.context?.state === "suspended") { node.context.resume().catch(() => {}); }
-                                if (!this.#volDragging && !S.wheelActive && Date.now() >= this.#volHoldUntil && sound.gainNode
-                                    && !isCoreFadeActive(ps) && Date.now() >= (S.fadeHolds.get(this.#soundId) || 0)) {
-                                    const eff = clampRatio(S.getPlaylistVolume(this.#playlistId) * S.getTrackVolume(this.#soundId) * getNormalizationGain(ps));
+                                if (!this.#volDragging && !S.wheelActive && Date.now() >= this.#volHoldUntil
+                                        && fadeRemainingMs(this.#soundId) === 0 && !isEndFadingNow(ps) && sound.gainNode) {
+                                    const eff = clampRatio(S.getPlaylistVolume(this.#playlistId) * getDocVolume(ps) * S.getTrackVolume(ps.id) * getNormalizationGain(ps));
                                     if (Math.abs(sound.gainNode.gain.value - eff) > 0.01) {
                                         cancelGainRamps(ps);
                                         sound.gainNode.gain.value = eff;
+                                        if (endFadeArmed.has(this.#soundId)) rearmEndFade(ps);
                                     }
                                 }
                             }
@@ -844,13 +938,39 @@ class EarPlayerWidget {
                 this.#prevTimeVal = -1;
             }
 
-            // Header controls (mode / repeat) live at playlist level now.
-            S.syncPlaylistHeaderControls(this.#playlistId);
-
-            if (ps.pausedTime !== null || ps.playing) this.#updateTimer = setTimeout(tick, 150);
-        };
-        tick();
+            // Header controls (mode / repeat) live at playlist level and are
+            // synced once per tick by the shared ticker, not per widget.
+            return playing;
     }
+}
+
+// ── Shared live ticker ──────────────────────────────────────────────────────
+// Один таймер на все виджеты вместо вечного self-цикла setTimeout у каждого.
+// Пока играет хотя бы один трек — тикает каждые 150 мс; когда играющих нет,
+// полностью останавливается и перезапускается хуком updatePlaylistSound
+// или созданием виджета. Поставленные на паузу треки перерисовываются
+// один раз (в момент паузы) и не держат таймер.
+const LIVE_TICK_MS = 150;
+let liveTickerId = null;
+
+function ensureLiveTicker() {
+    if (liveTickerId !== null) return;
+    const tickAll = () => {
+        liveTickerId = null;
+        let anyPlaying = false;
+        const playlistIds = new Set();
+        for (const w of [...S.controls.values()]) {
+            try {
+                if (w.tickLive()) anyPlaying = true;
+                playlistIds.add(w.playlistId);
+            } catch (err) {
+                console.warn("EAR | Live tick failed:", err);
+            }
+        }
+        for (const plId of playlistIds) S.syncPlaylistHeaderControls(plId);
+        if (anyPlaying) liveTickerId = setTimeout(tickAll, LIVE_TICK_MS);
+    };
+    liveTickerId = setTimeout(tickAll, LIVE_TICK_MS);
 }
 
 // ── Playlist navigation ─────────────────────────────────────────────────────
@@ -1035,16 +1155,15 @@ function syncGroupHeaders(sounds) {
         }
     }
     // Collapse state — animated. hdr.appliedCollapse tracks the applied state:
-    // the first sync applies instantly (fresh render), a state change runs the
-    // height/opacity animation.
+    // the first sync applies instantly (fresh render), a state change runs
+    // the height-slide animation.
     for (const [plId, hdr] of S.plHeaders) {
         if (!seen.has(plId)) { hdr.ac?.abort(); hdr.root.remove(); S.plHeaders.delete(plId); continue; }
         const collapsed = S.collapsedPls.has(plId);
         hdr.root.classList.toggle("ear-collapsed", collapsed);
-        if (hdr.collapseIcon) {
-            hdr.collapseIcon.className = collapsed ? "fa-solid fa-chevron-down" : "fa-solid fa-chevron-up";
-            setTooltip(hdr.collapseBtn, loc(collapsed ? "EAR.Expand" : "EAR.Collapse"));
-        }
+        // The chevron itself rotates via CSS on .ear-collapsed — the same
+        // pattern core playlist sections use (no icon class swapping).
+        setTooltip(hdr.collapseBtn, loc(collapsed ? "EAR.Expand" : "EAR.Collapse"));
         const rows = sounds.filter(s => s.element.dataset.playlistId === plId);
         if (hdr.appliedCollapse === undefined) {
             for (const s of rows) s.element.style.display = collapsed ? "none" : "";
@@ -1076,9 +1195,9 @@ function syncRailHeight(plId, hdr) {
     if (h > 0) hdr.root.style.setProperty("--ear-group-h", h + "px");
 }
 
-// Smooth collapse/expand: rows animate height+opacity, then collapse to
-// display:none (expand: the reverse). The rail follows via its own CSS
-// height transition and is re-measured exactly at the end.
+// Smooth collapse/expand: rows slide by height only (core does the same — no
+// opacity fade), then collapse to display:none (expand: the reverse). The
+// rail follows via its own CSS transition and is re-measured exactly at end.
 function animateGroupCollapse(plId, hdr, rows, collapse) {
     const DUR = 250;
     if (!rows.length) { syncRailHeight(plId, hdr); return; }
@@ -1094,14 +1213,12 @@ function animateGroupCollapse(plId, hdr, rows, collapse) {
             const el = s.element;
             el.style.overflow = "hidden";
             el.style.height = el.offsetHeight + "px";
-            el.style.opacity = "1";
         }
         void document.body.offsetHeight; // commit start values
         for (const s of rows) {
             const el = s.element;
             el.classList.add("ear-animating");
             el.style.height = "0px";
-            el.style.opacity = "0";
         }
     } else {
         for (const s of rows) {
@@ -1110,13 +1227,11 @@ function animateGroupCollapse(plId, hdr, rows, collapse) {
             el.classList.add("ear-animating");
             el.style.overflow = "hidden";
             el.style.height = "0px";
-            el.style.opacity = "0";
         }
         void document.body.offsetHeight; // commit start values
         for (const s of rows) {
             const el = s.element;
             el.style.height = el.scrollHeight + "px";
-            el.style.opacity = "1";
         }
     }
 
@@ -1127,7 +1242,6 @@ function animateGroupCollapse(plId, hdr, rows, collapse) {
             el.classList.remove("ear-animating");
             el.style.overflow = "";
             el.style.height = "";
-            el.style.opacity = "";
         }
         syncRailHeight(plId, hdr);
     }, DUR + 30);
@@ -1145,7 +1259,7 @@ function buildPlaylistHeader(plId) {
     const collapseBtn = document.createElement("button");
     collapseBtn.classList.add("ear-transport-btn", "ear-collapse-btn");
     const collapseIcon = document.createElement("i");
-    collapseIcon.className = "fa-solid fa-chevron-up";
+    collapseIcon.className = "fa-solid fa-angle-up";
     collapseBtn.appendChild(collapseIcon);
     setTooltip(collapseBtn, loc("EAR.Collapse"));
     stopEvent(collapseBtn);
@@ -1304,19 +1418,161 @@ function hideNativeControls(el) {
     if (nt) nt.style.display = "none";
 }
 
-// ── Monkey-patch PlaylistDirectory.render ────────────────────────────────────
+// ── PlaylistDirectory.render via libWrapper ─────────────────────────────────
 // ApplicationV2#render is async and resolves to the Application instance, so the
 // short-circuited return must preserve that contract (a bare `this` would break
 // callers that chain `.then()` on the render Promise).
-const PlaylistDir = foundry.applications.sidebar.tabs.PlaylistDirectory;
-const _origRender = PlaylistDir.prototype.render;
-PlaylistDir.prototype.render = function (...args) {
-    if (S.interactionLock) return Promise.resolve(this);
-    return _origRender.apply(this, args);
-};
+function patchPlaylistDirectoryRender() {
+    if (typeof globalThis.libWrapper?.register !== "function") return;
+    if (typeof foundry.applications?.sidebar?.tabs?.PlaylistDirectory?.prototype?.render !== "function") return;
+    globalThis.libWrapper.register(
+        MODULE_ID,
+        "foundry.applications.sidebar.tabs.PlaylistDirectory.prototype.render",
+        function (wrapped, ...args) {
+            if (S.interactionLock) return Promise.resolve(this);
+            return wrapped(...args);
+        },
+        "MIXED"
+    );
+}
 
-// ── Foundry hooks ───────────────────────────────────────────────────────────
+// ── Start-volume race fix ───────────────────────────────────────────────────
+// Core starts playlist audio at its own notion of loudness — the raw document
+// ps.volume (multiplied only by channel gains). EAR's extra stages (playlist ×
+// document volume × local track × normalization) arrived afterwards through
+// hooks and the live tick, so every fresh start played audibly louder for a
+// fraction of a second.
+// Rather than racing core after playback has begun, the two funnels that
+// compute a target volume for document-driven playback are rewritten to
+// produce EAR's effective value:
+//   • _createSound tags each Sound with the PlaylistSound that owns it;
+//   • Sound#play rewrites options.volume before #queuePlay builds the Web
+//     Audio pipeline, so the very first samples come out at the right level
+//     and core's own fade-in ramps to that value;
+//   • Sound#fade rewrites non-zero targets: _onStart re-fades toward raw
+//     ps.volume right after play(), and sync() re-fades playing sounds on
+//     every document update. Zero targets are stop / natural-end fades and
+//     must be left alone.
+const _ownedSounds = new WeakMap(); // Sound instance → owning PlaylistSound
+
+function earEffectiveVolume(ps) {
+    return clampRatio(S.getPlaylistVolume(ps.parent?.id) * getDocVolume(ps) * S.getTrackVolume(ps.id) * getNormalizationGain(ps));
+}
+
+function patchStartVolume() {
+    if (typeof globalThis.libWrapper?.register !== "function") return;
+    const plSoundCls = CONFIG.PlaylistSound?.documentClass;
+    const soundCls = foundry.audio?.Sound;
+    if (!plSoundCls || typeof plSoundCls.prototype?._createSound !== "function"
+            || typeof soundCls?.prototype?.play !== "function") {
+        log.warn("Start-volume patch skipped: unexpected Foundry audio API");
+        return;
+    }
+
+    globalThis.libWrapper.register(
+        MODULE_ID,
+        "CONFIG.PlaylistSound.documentClass.prototype._createSound",
+        function (wrapped, ...args) {
+            const sound = wrapped(...args);
+            if (sound) _ownedSounds.set(sound, this);
+            return sound;
+        },
+        "WRAPPER"
+    );
+
+    globalThis.libWrapper.register(
+        MODULE_ID,
+        "foundry.audio.Sound.prototype.play",
+        function (wrapped, options = {}) {
+            const ps = _ownedSounds.get(this);
+            let scheduleEnd = false;
+            if (ps && typeof options === "object" && options !== null) {
+                options.volume = earEffectiveVolume(ps);
+                // Leftover automation (an end/stop fade of a previous playback on
+                // this same Sound) would survive a restart and cut the fresh
+                // playback — clear it before core schedules the new ramps.
+                cancelGainRamps(ps);
+                endFadeArmed.delete(ps.id);
+                fadeWindows.delete(ps.id);
+                const fadeMs = getFadeDuration();
+                if (fadeMs > 0) {
+                    // Resuming from a pause/seek keeps its gain — only genuinely
+                    // fresh starts fade in from the very first samples.
+                    if (!(Number(ps.pausedTime) > 0.1)) {
+                        options.fade = Math.max(Number(options.fade) || 0, fadeMs);
+                        markFade(ps.id, fadeMs);
+                    }
+                    // Seamless loops never reach a natural end — no end fade.
+                    scheduleEnd = !options.loop && !ps.repeat;
+                }
+            }
+            const result = wrapped(options);
+            if (scheduleEnd) {
+                // Anchor the end fade once the pipeline (gainNode) exists.
+                void Promise.resolve(result).catch(() => {}).then(() => {
+                    const fresh = game.playlists.get(ps.parent?.id)?.sounds.get(ps.id) ?? ps;
+                    scheduleEndFade(fresh, getFadeDuration());
+                });
+            }
+            return result;
+        },
+        "WRAPPER"
+    );
+
+    if (typeof soundCls.prototype.fade === "function") {
+        globalThis.libWrapper.register(
+            MODULE_ID,
+            "foundry.audio.Sound.prototype.fade",
+            function (wrapped, volume, opts) {
+                const ps = _ownedSounds.get(this);
+                if (ps && Number.isFinite(volume) && volume > 0) {
+                    volume = earEffectiveVolume(ps);
+                    // While a fade-in window is open, stretch core's competing
+                    // re-fades (_onStart right after play, sync() on document
+                    // updates) to the rest of the window — their short native
+                    // durations would otherwise truncate the configured fade-in.
+                    const remain = fadeRemainingMs(ps.id);
+                    if (remain > 0) {
+                        opts = { ...(opts || {}), duration: Math.max(Number(opts?.duration) || 0, remain) };
+                    }
+                }
+                return wrapped(volume, opts);
+            },
+            "WRAPPER"
+        );
+    }
+
+    // Fade-out on stop (close button, skip to next, stop from any client):
+    // inject the configured duration when the caller did not ask for a fade.
+    // Pauses keep their own core path and are not affected.
+    if (typeof soundCls.prototype.stop === "function") {
+        globalThis.libWrapper.register(
+            MODULE_ID,
+            "foundry.audio.Sound.prototype.stop",
+            function (wrapped, options = {}) {
+                const ps = _ownedSounds.get(this);
+                if (ps) {
+                    endFadeArmed.delete(ps.id);
+                    const fadeMs = getFadeDuration();
+                    if (fadeMs > 0 && !(Number(options?.fade) > 0)) {
+                        options = { ...options, fade: fadeMs };
+                        markFade(ps.id, fadeMs);
+                    }
+                }
+                return wrapped(options);
+            },
+            "WRAPPER"
+        );
+    }
+}
+
+Hooks.once("setup", () => {
+    patchPlaylistDirectoryRender();
+    patchStartVolume();
+});
+
 Hooks.once("init", () => {
+
     // ── Internal settings (config: false, no UI) ──────────────────────────
     game.settings.register(MODULE_ID, SETTING_PLAYLIST_VOLUMES, {
         scope: "client",
@@ -1352,6 +1608,17 @@ Hooks.once("init", () => {
         scope: "client", config: false, type: Object, default: {},
         onChange: () => invalidateNormGains(),
     });
+    // Fade-in at track start / fade-out at track end (ms, 0 disables).
+    game.settings.register(MODULE_ID, SETTING_FADE_DURATION, {
+        scope: "client",
+        config: true,
+        type: Number,
+        default: DEFAULT_FADE_MS,
+        range: { min: 0, max: 8000, step: 250 },
+        name: "EAR.FadeDuration.Name",
+        hint: "EAR.FadeDuration.Hint",
+        onChange: () => { _fadeCache = undefined; },
+    });
 });
 
 Hooks.once("ready", () => {
@@ -1371,6 +1638,11 @@ Hooks.on("updatePlaylistSound", (sound, changes) => {
     if (S.seekingIds.has(sound.id)) return;
     if (S.interactionLock) return;
 
+    // Возобновить общий тикер виджетов: любое изменение звука (play/pause/seek)
+    // требует как минимум одного тика перерисовки; при отсутствии играющих
+    // треков тикер сам остановится после первого прохода.
+    ensureLiveTicker();
+
     // Stop preview when a track starts playing natively
     if (changes.playing === true) stopPreview(sound.id);
 
@@ -1389,14 +1661,17 @@ Hooks.on("updatePlaylistSound", (sound, changes) => {
         // of a playing sound with `sound.fade(volume, {duration: 500})` — a
         // scheduled Web Audio ramp to the server-side volume. Writing `.value`
         // alone cannot beat an active ramp, so each checkpoint cancels the
-        // scheduled automation first. Checkpoints are skipped inside the
-        // end-of-track fade window: killing that ramp made tracks end
-        // without their fade (#4).
+        // scheduled automation first.
         const reassert = () => {
-            if (isCoreFadeActive(sound)) return;
+            // A start or stop fade owns the gainNode right now — cancelling
+            // its automation would kill the audible ramp.
+            if (fadeRemainingMs(sound.id) > 0) return;
             cancelGainRamps(sound);
-            const t = clampRatio(S.getPlaylistVolume(plId) * S.getTrackVolume(sound.id) * getNormalizationGain(sound));
+            const t = clampRatio(S.getPlaylistVolume(plId) * getDocVolume(sound) * S.getTrackVolume(sound.id) * getNormalizationGain(sound));
             applyLocalVolume(sound, t);
+            // The cancel dropped the end-fade automation — rebuild it with the
+            // new anchor so the track still fades out at its end.
+            if (endFadeArmed.has(sound.id)) rearmEndFade(sound);
         };
         reassert();
         setTimeout(reassert, 0);
@@ -1408,7 +1683,6 @@ Hooks.on("updatePlaylistSound", (sound, changes) => {
     const stopped = changes.playing === false && (changes.pausedTime === undefined || changes.pausedTime === null);
     if (stopped) {
         stopPreview(sound.id);
-        S.fadeHolds.delete(sound.id);
 
         const w = S.controls.get(sound.id);
         if (w) {
@@ -1424,31 +1698,19 @@ Hooks.on("updatePlaylistSound", (sound, changes) => {
     // A starting track must come up at EAR's effective volume right away:
     // Foundry's own sync only knows channel × document volume. As above,
     // short deferred checkpoints outlast Foundry's post-hook sync + ramp.
-    // With a configured fade, EAR owns the ramp instead so the fade-in plays
-    // to EAR's target volume instead of being cut off by a value write (#4).
     if (changes.playing === true && plId) {
-        const fd = getCoreFadeDuration(sound);
-        const target = () =>
-            clampRatio(S.getPlaylistVolume(plId) * S.getTrackVolume(sound.id) * getNormalizationGain(sound));
-        if (fd > 0 && !sound.repeat) {
+        const assert = () => {
+            // During a fade-in the window is open and core's own ramps (rewritten
+            // by the fade patch to the effective target) own the gainNode.
+            if (fadeRemainingMs(sound.id) > 0) return;
             cancelGainRamps(sound);
-            applyLocalVolumeRamped(sound, target(), fd);
-            S.fadeHolds.set(sound.id, Date.now() + fd + 300);
-            const reassert = () => {
-                cancelGainRamps(sound);
-                applyLocalVolumeRamped(sound, target(), fd);
-            };
-            setTimeout(reassert, 250);
-        } else {
-            const assert = () => {
-                cancelGainRamps(sound);
-                applyLocalVolume(sound, target());
-            };
-            assert();
-            setTimeout(assert, 0);
-            setTimeout(assert, 50);
-            setTimeout(assert, 250);
-        }
+            const t = clampRatio(S.getPlaylistVolume(plId) * getDocVolume(sound) * S.getTrackVolume(sound.id) * getNormalizationGain(sound));
+            applyLocalVolume(sound, t);
+        };
+        assert();
+        setTimeout(assert, 0);
+        setTimeout(assert, 50);
+        setTimeout(assert, 250);
     }
     S.refreshDirectory();
 });
@@ -1484,7 +1746,7 @@ function injectPreviewControls() {
                 stopPreview(sId);
                 btn.classList.remove("ear-active");
             } else {
-                previewSound(ps, clampRatio(S.getPlaylistVolume(plId) * S.getTrackVolume(sId) * getNormalizationGain(ps) * _getGlobalChannelVolume(ps)));
+                previewSound(ps, clampRatio(S.getPlaylistVolume(plId) * getDocVolume(ps) * S.getTrackVolume(ps.id) * getNormalizationGain(ps) * _getGlobalChannelVolume(ps)));
                 btn.classList.add("ear-active");
             }
         });

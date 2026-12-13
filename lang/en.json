@@ -10,6 +10,8 @@
   "EAR.HideTrackNames": "Hide track names from players",
   "EAR.HideTrackNamesHint": "Players without Observer access see only the channel name (e.g. \"Music\") instead of the track title — no spoilers from track names",
   "EAR.PlaylistVolume": "Playlist volume",
+  "EAR.FadeDuration.Name": "Smooth track edges",
+  "EAR.FadeDuration.Hint": "Fade in at the start and fade out at the end of every track, in milliseconds. 0 disables the fades.",
   "EAR.Radio.Config.Title": "Radio point",
   "EAR.Radio.Config.Enable": "Radio point",
   "EAR.Radio.Config.Hint": "Turn this ambient sound into a radio using tracks from a playlist.",

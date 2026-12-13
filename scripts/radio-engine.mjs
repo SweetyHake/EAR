@@ -195,38 +195,43 @@ async function playSwitchNoise(placeable, radio) {
 
 export function patchAmbientSync() {
     if (patched) return;
+    if (typeof globalThis.libWrapper?.register !== "function") return;
+    if (typeof CONFIG.AmbientSound?.objectClass?.prototype?.sync !== "function") return;
     patched = true;
-    const cls = CONFIG.AmbientSound.objectClass;
-    const original = cls.prototype.sync;
-    cls.prototype.sync = async function(isAudible, volume, options = {}) {
-        const radio = getRadioFlags(this.document);
-        if (!isRadio(this.document)) return original.call(this, isAudible, volume, options);
-        if (!isAudible) {
-            clearAdvance(this);
-            if (this.sound) handledSounds.delete(this.sound);
-            return original.call(this, isAudible, volume, options);
-        }
-        await original.call(this, isAudible, volume, options);
-        const sound = this.sound;
-        if (!sound?.playing) return;
-        const seek = radio.seek?.trackIndex === radio.index ? radio.seek : null;
-        const signature = `${this.document.path}|${radio.index}|${seek?.requestedAt ?? ""}`;
-        if (handledSounds.get(sound) === signature) return;
-        const previousTrack = lastTrackByPlaceable.get(this);
-        const isSwitch = previousTrack !== undefined && previousTrack !== signature;
-        handledSounds.set(sound, signature);
-        lastTrackByPlaceable.set(this, signature);
-        const now = game.time?.serverTime ?? Date.now();
-        const elapsed = seek ? Math.max(0, (now - seek.requestedAt) / 1000) : 0;
-        const offset = Math.max(0, seek ? seek.offset + elapsed : (radio.tracks?.[radio.index]?.start ?? 0));
-        if (Math.abs((sound.currentTime ?? 0) - offset) > 0.75) {
-            try {
-                const targetVolume = clampRatio(sound.volume ?? volume);
-                await sound.stop({ fade: 0 });
-                await sound.play({ offset, volume: targetVolume, fade: 250, loop: true });
-            } catch (error) { log.warn("Radio offset:", error.message); }
-        }
-        if (isSwitch) playSwitchNoise(this, radio);
-        scheduleAdvance(this, radio);
-    };
+    globalThis.libWrapper.register(
+        MODULE_ID,
+        "CONFIG.AmbientSound.objectClass.prototype.sync",
+        async function(wrapped, isAudible, volume, options = {}) {
+            const radio = getRadioFlags(this.document);
+            if (!isRadio(this.document)) return wrapped(isAudible, volume, options);
+            if (!isAudible) {
+                clearAdvance(this);
+                if (this.sound) handledSounds.delete(this.sound);
+                return wrapped(isAudible, volume, options);
+            }
+            await wrapped(isAudible, volume, options);
+            const sound = this.sound;
+            if (!sound?.playing) return;
+            const seek = radio.seek?.trackIndex === radio.index ? radio.seek : null;
+            const signature = `${this.document.path}|${radio.index}|${seek?.requestedAt ?? ""}`;
+            if (handledSounds.get(sound) === signature) return;
+            const previousTrack = lastTrackByPlaceable.get(this);
+            const isSwitch = previousTrack !== undefined && previousTrack !== signature;
+            handledSounds.set(sound, signature);
+            lastTrackByPlaceable.set(this, signature);
+            const now = game.time?.serverTime ?? Date.now();
+            const elapsed = seek ? Math.max(0, (now - seek.requestedAt) / 1000) : 0;
+            const offset = Math.max(0, seek ? seek.offset + elapsed : (radio.tracks?.[radio.index]?.start ?? 0));
+            if (Math.abs((sound.currentTime ?? 0) - offset) > 0.75) {
+                try {
+                    const targetVolume = clampRatio(sound.volume ?? volume);
+                    await sound.stop({ fade: 0 });
+                    await sound.play({ offset, volume: targetVolume, fade: 250, loop: true });
+                } catch (error) { log.warn("Radio offset:", error.message); }
+            }
+            if (isSwitch) playSwitchNoise(this, radio);
+            scheduleAdvance(this, radio);
+        },
+        "WRAPPER"
+    );
 }

@@ -6,6 +6,9 @@ const playlistSyncTimers = new Map();
 
 Hooks.once("init", () => {
     legacyRadioActive = game.modules.get("ag-radio")?.active === true;
+});
+
+Hooks.once("setup", () => {
     if (!legacyRadioActive) patchAmbientSync();
 });
 
