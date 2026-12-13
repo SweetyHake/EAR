@@ -15,7 +15,7 @@
 .ear-player {
     width: 100%;
     margin-top: 2px;
-    padding: 7px 8px 7px 16px;
+    padding: 9px 8px 7px 10px;
     background: var(--ear-bg);
     border-radius: 6px;
     display: flex;
@@ -26,15 +26,16 @@
     overflow: hidden;
 }
 
+/* Accent strip runs along the TOP edge of each player row (clipped by the
+   container's rounded corners via overflow: hidden). */
 .ear-player::before {
     content: "";
     position: absolute;
     top: 0;
-    bottom: 0;
-    left: -2px;
-    width: 8px;
+    left: 0;
+    right: 0;
+    height: 3px;
     background: var(--ear-accent);
-    border-radius: 90% 0 0 90%;
 }
 
 .ear-top-row {
@@ -371,12 +372,15 @@
     height: 18px;
 }
 
+/* Collapse chevron — mirrors core playlist sections: a single fa-angle-up
+   glyph, pure CSS 180° rotation over 250ms ease while the rows slide under
+   it. Expanded groups show it flipped (arrow down), collapsed — as-is. */
 .ear-pl-header .ear-collapse-btn i {
-    transition: transform 0.15s;
+    transition: all 0.25s ease;
 }
 
-.ear-pl-header .ear-collapse-btn:hover i {
-    transform: scale(1.15);
+.ear-pl-header:not(.ear-collapsed) .ear-collapse-btn i {
+    transform: rotate(180deg);
 }
 
 /* Foundry's own row spacing would break the continuous group block — collapse
@@ -392,10 +396,11 @@
     padding: 0;
 }
 
-/* Collapse/expand animation state (set by animateGroupCollapse). */
+/* Collapse/expand animation state (set by animateGroupCollapse) — height
+   only, same 250ms ease curve core uses for its expandable sections. */
 #playlists .currently-playing .sound.ear-animating {
     overflow: hidden;
-    transition: height 0.25s ease, opacity 0.2s ease;
+    transition: height 0.25s ease;
 }
 
 /* Indent grouped tracks: no own top radius, no shadow, no vertical gaps —

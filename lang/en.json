@@ -10,6 +10,8 @@
   "EAR.HideTrackNames": "Hide track names from players",
   "EAR.HideTrackNamesHint": "Players without Observer access see only the channel name (e.g. \"Music\") instead of the track title — no spoilers from track names",
   "EAR.PlaylistVolume": "Playlist volume",
+  "EAR.FadeDuration.Name": "Smooth track edges",
+  "EAR.FadeDuration.Hint": "Fade in at the start and fade out at the end of every track, in milliseconds. 0 disables the fades.",
   "EAR.Radio.Config.Title": "Radio point",
   "EAR.Radio.Config.Enable": "Radio point",
   "EAR.Radio.Config.Hint": "Turn this ambient sound into a radio using tracks from a playlist.",
@@ -28,5 +30,14 @@
   "EAR.Radio.Mode.Repeat": "Repeat one",
   "EAR.Radio.LegacyWarning": "Disable the separate AG Radio module: radio is already integrated into Enhanced Audio Resources.",
   "EAR.Collapse": "Collapse playlist",
-  "EAR.Expand": "Expand playlist"
+  "EAR.Expand": "Expand playlist",
+  "EAR.ImportStarted": "Importing {source}…",
+  "EAR.ImportDone": "Added \"{title}\" to playlist \"{playlist}\"",
+  "EAR.ImportFailed": "Import failed: {error}",
+  "EAR.ImportServiceDown": "EAR importer service is not running. Start service/start-importer.bat from the module folder and try again.",
+  "EAR.ImportGMOnly": "Track import is available to the GM only",
+  "EAR.ImportUsage": "Usage: /track <youtube/spotify link or search text> [--pl=EAR Imports]",
+  "EAR.ImportServiceUrl": "Importer service URL",
+  "EAR.ImportServiceUrlHint": "Optional: address of the local yt-dlp helper (service/ear-importer-service.mjs). The module works without it via public Invidious instances.",
+  "EAR.ImportNoInstance": "No working audio source found. Details: {errors}"
 }
