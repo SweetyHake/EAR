@@ -305,7 +305,7 @@ function scheduleEndFade(ps, fadeMs) {
         if (!s?.gainNode || !s.playing) return;
         const ctx = s.context || s._context;
         if (!ctx) return;
-        const durMs = Number(s.duration);
+        const durMs = Number(s.duration) * 1000;
         if (!Number.isFinite(durMs) || durMs <= 0) return;
         const offsetMs = Math.max(0, Number(s.currentTime) || 0) * 1000;
         const startInMs = durMs - offsetMs - fadeMs;
@@ -402,6 +402,8 @@ class EarPlayerWidget {
     #seekDragging = false;
     #seekOnMove   = null;
     #seekOnUp     = null;
+    #seekOnCancel = null;
+    #seekToken    = 0;
     #updating     = false;
     #prevTimeVal  = -1;
     #lastAudioCheck = 0;
@@ -413,7 +415,7 @@ class EarPlayerWidget {
     // DOM refs
     #wrapper; #playIcon; #trackName;
     #volIcon; #volText; #volSlider;
-    #curTime; #totalTime; #seekFill; #seekHandle;
+    #curTime; #totalTime; #seekTrack; #seekFill; #seekHandle;
 
     constructor(soundId, playlistId, ps, pl, duration) {
         this.#soundId = soundId;
@@ -470,13 +472,20 @@ class EarPlayerWidget {
         this.destroy();
     }
 
+    #clearSeekListeners() {
+        if (this.#seekOnMove)   document.removeEventListener("pointermove",   this.#seekOnMove,   true);
+        if (this.#seekOnUp)     document.removeEventListener("pointerup",     this.#seekOnUp,     true);
+        if (this.#seekOnCancel) document.removeEventListener("pointercancel", this.#seekOnCancel, true);
+        this.#seekOnMove   = null;
+        this.#seekOnUp     = null;
+        this.#seekOnCancel = null;
+    }
+
     destroy() {
         this.#abort.abort();
         this.#docAbort.abort();
-        if (this.#seekOnMove) document.removeEventListener("pointermove", this.#seekOnMove, true);
-        if (this.#seekOnUp)   document.removeEventListener("pointerup",   this.#seekOnUp,   true);
-        this.#seekOnMove = null;
-        this.#seekOnUp   = null;
+        this.#clearSeekListeners();
+        this.#seekDragging = false;
         if (this.#wrapper?.parentNode) this.#wrapper.remove();
     }
 
@@ -558,6 +567,7 @@ class EarPlayerWidget {
 
         const seekTrack = document.createElement("div");
         seekTrack.classList.add("ear-seek-track");
+        this.#seekTrack = seekTrack;
         this.#seekFill = document.createElement("div");
         this.#seekFill.classList.add("ear-seek-fill");
         this.#seekHandle = document.createElement("div");
@@ -632,7 +642,10 @@ class EarPlayerWidget {
                         const pm = pl.mode;
                         if (pm !== 2) await safeUpdate(pl, { mode: 2 });
                         await safeUpdate(ps, { playing: true });
-                        if (pm !== 2) setTimeout(() => safeUpdate(pl, { mode: pm }), 500);
+                        if (pm !== 2) setTimeout(() => {
+                            const plFresh = game.playlists.get(this.#playlistId);
+                            if (plFresh) safeUpdate(plFresh, { mode: pm });
+                        }, 500);
                         return;
                     }
                     await safeUpdate(ps, { playing: true });
@@ -668,10 +681,12 @@ class EarPlayerWidget {
             this.#volDragging = false;
             const { ps } = this.#docs();
             const v = parseFloat(this.#volSlider.value);
-            if (this.#volAlt || !ps) {
-                await VC.setPlaylistVolume(this.#playlistId, v);
-            } else {
-                await VC.setTrackVolume(ps, v);
+            if (Number.isFinite(v)) {
+                if (this.#volAlt || !ps) {
+                    await VC.setPlaylistVolume(this.#playlistId, v);
+                } else {
+                    await VC.setTrackVolume(ps, v);
+                }
             }
             // The local volume is applied instantly; this short hold only
             // covers Foundry's own gainNode resets around the update.
@@ -720,7 +735,7 @@ class EarPlayerWidget {
             this.#seekHandle.addEventListener("click", e => { e.stopPropagation(); e.preventDefault(); }, { signal });
         } else {
             this.#seekHandle.style.display = "none";
-            seekTrack.style.cursor = "default";
+            seekTrack.style.cursor = "var(--cursor-default, default)";
         }
         seekTrack.addEventListener("click", e => { e.stopPropagation(); e.preventDefault(); }, { signal });
         seekTrack.addEventListener("dblclick", e => { e.stopPropagation(); e.preventDefault(); }, { signal });
@@ -749,7 +764,7 @@ class EarPlayerWidget {
 
     // ── Seek helpers ────────────────────────────────────────────────────
     _getProgress(e) {
-        const seekTrack = this.#wrapper.querySelector(".ear-seek-track");
+        const seekTrack = this.#seekTrack ?? this.#wrapper.querySelector(".ear-seek-track");
         const rect = seekTrack.getBoundingClientRect();
         return clampRatio((e.clientX - rect.left) / rect.width);
     }
@@ -770,42 +785,67 @@ class EarPlayerWidget {
         e.stopPropagation(); e.preventDefault();
         const { ps } = this.#docs();
         if (!ps) return;
+        this.#clearSeekListeners();
         this.#seekDragging = true;
         S.setInteractionLock(true);
         this.#seekHandle.classList.add("ear-dragging");
-        this.#seekHandle.setPointerCapture(e.pointerId);
+        try { this.#seekHandle.setPointerCapture(e.pointerId); } catch (_) {}
         this.#seekOnMove = ev => { if (!this.#seekDragging) return; ev.stopPropagation(); this._updateVis(this._getProgress(ev), ps, 0); };
+        this.#seekOnCancel = () => {
+            if (!this.#seekDragging) return;
+            this.#seekDragging = false;
+            this.#seekHandle.classList.remove("ear-dragging");
+            this.#clearSeekListeners();
+            S.setInteractionLock(false);
+        };
         this.#seekOnUp = async ev => {
             if (!this.#seekDragging) return;
             this.#seekDragging = false; ev.stopPropagation();
             this.#seekHandle.classList.remove("ear-dragging");
-            document.removeEventListener("pointermove", this.#seekOnMove, true);
-            document.removeEventListener("pointerup",   this.#seekOnUp,   true);
-            this.#seekOnMove = null;
-            this.#seekOnUp   = null;
+            this.#clearSeekListeners();
             this.#updating = true;
-            const dur = getDuration(ps, 0);
-            let time = clampRatio(this._getProgress(ev)) * dur;
-            if (time < 0.5) time = 0.001;
-            await this.#seekTo(ps, time);
-            this.#updating = false;
+            try {
+                const dur = getDuration(ps, 0);
+                let time = clampRatio(this._getProgress(ev)) * dur;
+                if (time < 0.5) time = 0.001;
+                await this.#seekTo(ps, time);
+            } finally {
+                this.#updating = false;
+            }
         };
-        document.addEventListener("pointermove", this.#seekOnMove, true);
-        document.addEventListener("pointerup",   this.#seekOnUp,   true);
+        document.addEventListener("pointermove",   this.#seekOnMove,   true);
+        document.addEventListener("pointerup",     this.#seekOnUp,     true);
+        document.addEventListener("pointercancel", this.#seekOnCancel, true);
         this._updateVis(this._getProgress(e), ps, 0);
     }
 
     async #seekTo(ps, time) {
+        const token = ++this.#seekToken;
         S.seekingIds.add(this.#soundId);
         S.setInteractionLock(true);
-        const safety = setTimeout(() => { S.seekingIds.delete(this.#soundId); S.setInteractionLock(false); S.refreshDirectory(); }, 5000);
-        const wasPlaying = ps.playing;
-        // Combine pause + position into one update to halve the round-trips.
-        if (wasPlaying) await safeUpdate(ps, { playing: false, pausedTime: time });
-        else await safeUpdate(ps, { pausedTime: time });
-        if (wasPlaying) await safeUpdate(ps, { playing: true });
-        clearTimeout(safety);
-        setTimeout(() => { S.seekingIds.delete(this.#soundId); S.setInteractionLock(false); S.refreshDirectory(); }, 120);
+        const safety = setTimeout(() => {
+            if (token !== this.#seekToken) return;
+            S.seekingIds.delete(this.#soundId);
+            S.setInteractionLock(false);
+            S.refreshDirectory();
+        }, 5000);
+        try {
+            const wasPlaying = ps.playing;
+            // Combine pause + position into one update to halve the round-trips.
+            if (wasPlaying) await safeUpdate(ps, { playing: false, pausedTime: time });
+            else await safeUpdate(ps, { pausedTime: time });
+            if (wasPlaying) await safeUpdate(ps, { playing: true });
+        } finally {
+            clearTimeout(safety);
+            if (token === this.#seekToken) {
+                setTimeout(() => {
+                    if (token !== this.#seekToken) return;
+                    S.seekingIds.delete(this.#soundId);
+                    S.setInteractionLock(false);
+                    S.refreshDirectory();
+                }, 120);
+            }
+        }
     }
 
     // ── Volume visual ───────────────────────────────────────────────────
@@ -1054,7 +1094,8 @@ async function handleDirectory(directory) {
             const timer = setTimeout(() => {
                 S._pendingDelete.delete(sid);
                 const w = S.controls.get(sid);
-                if (w && !document.querySelector(`[data-sound-id="${sid}"]`)) {
+                const escSid = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(sid) : sid;
+                if (w && !document.querySelector(`[data-sound-id="${escSid}"]`)) {
                     w.destroy();
                     S.controls.delete(sid);
                 }
@@ -1149,16 +1190,20 @@ function syncGroupHeaders(sounds) {
     // Mark the last track of each group so CSS can close its bottom corners
     // and end the guide line (":last-child" is unusable — .sound siblings mix
     // playlists in the DOM).
-    for (const [plId, sid] of lastOfGroup) {
-        for (const [ctrlId, w] of S.controls) {
-            w.wrapper.classList.toggle("ear-group-end", ctrlId === sid && w.playlistId === plId);
-        }
+    for (const [ctrlId, w] of S.controls) {
+        w.wrapper.classList.toggle("ear-group-end", lastOfGroup.get(w.playlistId) === ctrlId);
     }
     // Collapse state — animated. hdr.appliedCollapse tracks the applied state:
     // the first sync applies instantly (fresh render), a state change runs
     // the height-slide animation.
     for (const [plId, hdr] of S.plHeaders) {
-        if (!seen.has(plId)) { hdr.ac?.abort(); hdr.root.remove(); S.plHeaders.delete(plId); continue; }
+        if (!seen.has(plId)) {
+            if (hdr.animTimer) { clearTimeout(hdr.animTimer); hdr.animTimer = null; }
+            hdr.ac?.abort();
+            hdr.root.remove();
+            S.plHeaders.delete(plId);
+            continue;
+        }
         const collapsed = S.collapsedPls.has(plId);
         hdr.root.classList.toggle("ear-collapsed", collapsed);
         // The chevron itself rotates via CSS on .ear-collapsed — the same
@@ -1200,6 +1245,7 @@ function syncRailHeight(plId, hdr) {
 // rail follows via its own CSS transition and is re-measured exactly at end.
 function animateGroupCollapse(plId, hdr, rows, collapse) {
     const DUR = 250;
+    if (hdr.animTimer) { clearTimeout(hdr.animTimer); hdr.animTimer = null; }
     if (!rows.length) { syncRailHeight(plId, hdr); return; }
 
     if (!collapse) {
@@ -1235,7 +1281,8 @@ function animateGroupCollapse(plId, hdr, rows, collapse) {
         }
     }
 
-    setTimeout(() => {
+    hdr.animTimer = setTimeout(() => {
+        hdr.animTimer = null;
         for (const s of rows) {
             const el = s.element;
             if (collapse) el.style.display = "none";
@@ -1327,8 +1374,10 @@ function buildPlaylistHeader(plId) {
         if (hdr) hdr.dragging = false;
         const v = parseFloat(slider.value);
         // Alt on a header slider targets the global music channel instead.
-        if (altDrag) await game.settings.set("core", "globalPlaylistVolume", v);
-        else await VC.setPlaylistVolume(plId, v);
+        if (Number.isFinite(v)) {
+            if (altDrag) await game.settings.set("core", "globalPlaylistVolume", v);
+            else await VC.setPlaylistVolume(plId, v);
+        }
         altDrag = false;
         setTimeout(() => S.setInteractionLock(false), 30);
     };
@@ -1371,10 +1420,12 @@ function buildPlaylistHeader(plId) {
         stopEvent(repeatBtn);
         repeatBtn.addEventListener("click", async e => {
             e.stopPropagation(); e.preventDefault();
+            const plNow = game.playlists.get(plId);
+            if (!plNow) return;
             // Playing sounds if any, otherwise the whole playlist — the button
             // must work while nothing is playing too.
-            const playing = pl.sounds.filter(s => s.playing);
-            const pool = playing.length ? playing : pl.sounds;
+            const playing = plNow.sounds.filter(s => s.playing);
+            const pool = playing.length ? playing : plNow.sounds;
             // Optimistic feedback — corrected by syncPlaylistHeaderControls.
             const next = !pool.some(s => s.repeat);
             repeatBtn.classList.toggle("ear-active", next);
@@ -1392,12 +1443,14 @@ function buildPlaylistHeader(plId) {
         stopEvent(modeBtn);
         modeBtn.addEventListener("click", async e => {
             e.stopPropagation(); e.preventDefault();
-            const next = getNextMode(pl.mode);
+            const plNow = game.playlists.get(plId);
+            if (!plNow) return;
+            const next = getNextMode(plNow.mode);
             // Optimistic feedback — corrected by syncPlaylistHeaderControls.
             modeIcon.className = getModeData(next).icon;
             hdrCache.cachedMode = getModeData(next).icon;
             setTooltip(modeBtn, getModeLabel(next));
-            await safeUpdate(pl, { mode: next });
+            await safeUpdate(plNow, { mode: next });
         });
 
         cg.appendChild(repeatBtn);
@@ -1631,6 +1684,7 @@ Hooks.once("ready", () => {
 // `renderSidebarTab` hook would fire for the same render again, so it is not subscribed.
 Hooks.on("renderPlaylistDirectory", dir => {
     if (!S.interactionLock) handleDirectory(dir);
+    if (game.user.isGM) ensurePreviewObserver();
     setTimeout(injectPreviewControls, 16);
 });
 
@@ -1662,16 +1716,19 @@ Hooks.on("updatePlaylistSound", (sound, changes) => {
         // scheduled Web Audio ramp to the server-side volume. Writing `.value`
         // alone cannot beat an active ramp, so each checkpoint cancels the
         // scheduled automation first.
+        const soundId = sound.id;
         const reassert = () => {
             // A start or stop fade owns the gainNode right now — cancelling
             // its automation would kill the audible ramp.
-            if (fadeRemainingMs(sound.id) > 0) return;
-            cancelGainRamps(sound);
-            const t = clampRatio(S.getPlaylistVolume(plId) * getDocVolume(sound) * S.getTrackVolume(sound.id) * getNormalizationGain(sound));
-            applyLocalVolume(sound, t);
+            if (fadeRemainingMs(soundId) > 0) return;
+            const fresh = game.playlists.get(plId)?.sounds.get(soundId);
+            if (!fresh) return;
+            cancelGainRamps(fresh);
+            const t = clampRatio(S.getPlaylistVolume(plId) * getDocVolume(fresh) * S.getTrackVolume(soundId) * getNormalizationGain(fresh));
+            applyLocalVolume(fresh, t);
             // The cancel dropped the end-fade automation — rebuild it with the
             // new anchor so the track still fades out at its end.
-            if (endFadeArmed.has(sound.id)) rearmEndFade(sound);
+            if (endFadeArmed.has(soundId)) rearmEndFade(fresh);
         };
         reassert();
         setTimeout(reassert, 0);
@@ -1699,13 +1756,16 @@ Hooks.on("updatePlaylistSound", (sound, changes) => {
     // Foundry's own sync only knows channel × document volume. As above,
     // short deferred checkpoints outlast Foundry's post-hook sync + ramp.
     if (changes.playing === true && plId) {
+        const soundId = sound.id;
         const assert = () => {
             // During a fade-in the window is open and core's own ramps (rewritten
             // by the fade patch to the effective target) own the gainNode.
-            if (fadeRemainingMs(sound.id) > 0) return;
-            cancelGainRamps(sound);
-            const t = clampRatio(S.getPlaylistVolume(plId) * getDocVolume(sound) * S.getTrackVolume(sound.id) * getNormalizationGain(sound));
-            applyLocalVolume(sound, t);
+            if (fadeRemainingMs(soundId) > 0) return;
+            const fresh = game.playlists.get(plId)?.sounds.get(soundId);
+            if (!fresh?.playing) return;
+            cancelGainRamps(fresh);
+            const t = clampRatio(S.getPlaylistVolume(plId) * getDocVolume(fresh) * S.getTrackVolume(soundId) * getNormalizationGain(fresh));
+            applyLocalVolume(fresh, t);
         };
         assert();
         setTimeout(assert, 0);
@@ -1802,6 +1862,7 @@ Hooks.on("preUpdatePlaylistSound", (doc, changes) => {
 });
 
 // ── Global wheel handler (track rows) ───────────────────────────────────────
+let _wheelReleaseTimer = null;
 document.addEventListener("wheel", e => {
     const earEl = e.target.closest(DOM.player);
     if (!earEl) return;
@@ -1815,6 +1876,9 @@ document.addEventListener("wheel", e => {
     if (!slider) return;
 
     S.wheelActive = true;
+    clearTimeout(_wheelReleaseTimer);
+    _wheelReleaseTimer = null;
+    const altKey = e.altKey;
     const cur = parseFloat(slider.value);
     const nv = clampRatio(cur + (e.deltaY < 0 ? 0.01 : -0.01));
 
@@ -1827,7 +1891,7 @@ document.addEventListener("wheel", e => {
 
     const ps = game.playlists.get(plId)?.sounds.get(soundId);
     // Default: this track only. Alt: whole playlist.
-    if (e.altKey) {
+    if (altKey) {
         VC.setPlaylistVolumeLive(plId, nv);
     } else if (ps) {
         VC.setTrackVolume(ps, nv);
@@ -1837,11 +1901,14 @@ document.addEventListener("wheel", e => {
     S.wheelThrottle = setTimeout(async () => {
         S.wheelThrottle = null;
         const final = parseFloat(slider.value);
-        if (!ps) return;
-        if (e.altKey) await VC.setPlaylistVolume(plId, final);
-        else await VC.setTrackVolume(ps, final);
+        const freshPs = game.playlists.get(plId)?.sounds.get(soundId);
+        if (Number.isFinite(final)) {
+            if (altKey) await VC.setPlaylistVolume(plId, final);
+            else if (freshPs) await VC.setTrackVolume(freshPs, final);
+        }
         S.controls.get(soundId)?.holdVolume(400);
-        setTimeout(() => { S.wheelActive = false; }, 50);
+        clearTimeout(_wheelReleaseTimer);
+        _wheelReleaseTimer = setTimeout(() => { _wheelReleaseTimer = null; S.wheelActive = false; }, 50);
     }, 250);
 }, { passive: false, capture: true });
 
@@ -1854,15 +1921,15 @@ Hooks.once("ready", () => {
             const pl = game.playlists.get(plId);
             if (!pl) return ui.notifications.error("Playlist not found.");
 
-            const n = ui.notifications.info(loc("EAR.NormalizeProgress", { name: pl.name, cur: 0, total: "?" }), { permanent: true });
+            const n = ui.notifications.info(game.i18n.format("EAR.NormalizeProgress", { name: pl.name, cur: 0, total: "?" }), { permanent: true });
             try {
-                const gains = await analyzePlaylist(plId, (done, total, name) => {
-                    n.textContent = loc("EAR.NormalizeProgress", { name: pl.name, cur: done, total: total });
+                const gains = await analyzePlaylist(plId, (done, total) => {
+                    n.textContent = game.i18n.format("EAR.NormalizeProgress", { name: pl.name, cur: done, total });
                 });
                 if (gains && Object.keys(gains).length > 0) {
                     await setNormalizationGains(plId, gains);
                     S.applyVolumeToPlaylist(plId);
-                    n.textContent = loc("EAR.NormalizeDone", { name: pl.name, count: Object.keys(gains).length });
+                    n.textContent = game.i18n.format("EAR.NormalizeDone", { name: pl.name, count: Object.keys(gains).length });
                     setTimeout(() => n.remove(), 3000);
                 } else {
                     n.remove();

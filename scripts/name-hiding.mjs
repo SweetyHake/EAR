@@ -28,24 +28,27 @@ function hideSoundNames() {
 
         // EAR player track name
         for (const earEl of el.querySelectorAll(".ear-track-name")) {
-            earEl.textContent = replacement;
-            earEl.title = "";
-            if (earEl.dataset) earEl.dataset.tooltip = "";
+            if (earEl.textContent !== replacement) {
+                earEl.textContent = replacement;
+            }
+            if (earEl.title) earEl.title = "";
+            if (earEl.dataset && earEl.dataset.tooltip) earEl.dataset.tooltip = "";
         }
 
-        // Walk leaf text nodes to catch any other mention of the track name.
+        // Walk leaf elements to catch any other mention of the track name without redundant writes.
         // Replaced nodes are marked so they can be restored when hiding is off.
-        for (const child of el.querySelectorAll("*")) {
-            if (child.children.length > 0) continue;
+        for (const child of el.querySelectorAll("span, p, a, div, h4, h5, label")) {
+            if (child.childElementCount > 0) continue;
             if (child.closest(".ear-player")) continue; // EAR widgets handle names themselves
-            const tag = child.tagName.toLowerCase();
-            if (tag === "i" || tag === "button" || tag === "input" || tag === "select") continue;
             if (child.dataset.earHidden || child.textContent.trim() === ps.name) {
-                child.textContent = replacement;
-                child.title = "";
-                if (child.dataset) child.dataset.tooltip = "";
-                if (hide) child.dataset.earHidden = "1";
-                else delete child.dataset.earHidden;
+                if (child.textContent !== replacement) child.textContent = replacement;
+                if (child.title) child.title = "";
+                if (child.dataset && child.dataset.tooltip) child.dataset.tooltip = "";
+                if (hide) {
+                    if (child.dataset.earHidden !== "1") child.dataset.earHidden = "1";
+                } else if (child.dataset.earHidden) {
+                    delete child.dataset.earHidden;
+                }
             }
         }
     }
@@ -70,6 +73,7 @@ function resolvePlaylist(el) {
 
 // ── Single MutationObserver (replaces setTimeout cascades) ──────────────────
 let observer = null;
+let observedTarget = null;
 let debounce = null;
 let hookDebounce = null;
 
@@ -82,16 +86,26 @@ function scheduleHideNames() {
 }
 
 function ensureObserver() {
-    if (game.user.isGM || observer) return;
-    const sidebar = document.querySelector("#sidebar");
-    if (!sidebar) return;
+    if (game.user.isGM) return;
+    // Scope observer strictly to #playlists (fallback to #sidebar only if #playlists is not mounted yet)
+    // so chat messages, combat tracker updates, and other sidebar tabs never trigger playlist DOM scans.
+    const playlistsEl = document.querySelector("#playlists");
+    if (observer && (playlistsEl ? observedTarget === playlistsEl : observedTarget?.isConnected)) return;
+    const target = playlistsEl ?? document.querySelector("#sidebar");
+    if (!target) return;
+
+    if (observer) {
+        observer.disconnect();
+        observer = null;
+        observedTarget = null;
+    }
 
     observer = new MutationObserver(mutations => {
         let relevant = false;
-        for (const m of mutations) {
-            // Text nodes have no `.closest` — resolve to their parent element so the
-            // `.ear-player` filter works and EAR's own time updates are ignored.
+        for (let i = 0; i < mutations.length; i++) {
+            const m = mutations[i];
             const el = m.target.nodeType === Node.TEXT_NODE ? m.target.parentElement : m.target;
+            if (!playlistsEl && el && !el.closest?.("#playlists")) continue;
             if (el?.closest?.(".ear-player")) continue;
             if (m.type === "childList" && m.addedNodes.length) { relevant = true; break; }
             if (m.type === "characterData") { relevant = true; break; }
@@ -101,7 +115,8 @@ function ensureObserver() {
         debounce = setTimeout(() => { debounce = null; hideSoundNames(); }, 80);
     });
 
-    observer.observe(sidebar, { childList: true, subtree: true, characterData: true });
+    observedTarget = target;
+    observer.observe(target, { childList: true, subtree: true, characterData: true });
     log.debug("Name-hiding observer started");
 }
 

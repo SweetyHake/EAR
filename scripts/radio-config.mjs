@@ -5,8 +5,11 @@ import { playTrack, radioStep, seekRadio, setRadioPower, scanPlaylist } from "./
 const SECTION_CLASS = "ear-radio-config";
 const TEMPLATE = "modules/ear/templates/radio-config.hbs";
 const durations = new Map();
+const pendingDurations = new Map();
 const tickTimers = new Map();
 const renderQueues = new Map();
+const renderTemplateFn = (...args) =>
+    (foundry?.applications?.handlebars?.renderTemplate ?? globalThis.renderTemplate)(...args);
 
 function buildContext(doc) {
     const stored = getRadioFlags(doc);
@@ -55,7 +58,7 @@ async function inject(app, element) {
         anchor ? form.insertBefore(fieldset, anchor) : form.appendChild(fieldset);
         wireSection(fieldset, app);
     }
-    const html = await renderTemplate(TEMPLATE, buildContext(app.document));
+    const html = await renderTemplateFn(TEMPLATE, buildContext(app.document));
     if (!element.isConnected || !fieldset.isConnected) return;
     const scrollState = captureScrollState(element, form);
     const list = fieldset.querySelector(".ear-radio-tracks");
@@ -111,7 +114,11 @@ function wireSection(section, app) {
         button.disabled = true;
         try {
             switch (button.dataset.radioAction) {
-                case "play": await playTrack(doc.id, Number(button.dataset.index)); break;
+                case "play": {
+                    const idx = Number(button.dataset.index);
+                    if (Number.isInteger(idx) && idx >= 0) await playTrack(doc.id, idx);
+                    break;
+                }
                 case "next": await radioStep(doc.id, 1); break;
                 case "prev": await radioStep(doc.id, -1); break;
                 case "power": await setRadioPower(doc.id, doc.hidden); break;
@@ -160,7 +167,7 @@ export function closeConfigIfOpen(soundId) {
 function startTick(app) {
     clearTimeout(tickTimers.get(app.id));
     tickTimers.delete(app.id);
-    if (!app.element?.isConnected) return;
+    if (!app.rendered || !app.element?.isConnected) return;
     const current = app.element.querySelector("[data-radio-current-time]");
     const duration = app.element.querySelector("[data-radio-track-duration]");
     const slider = app.element.querySelector("[data-radio-seek]");
@@ -182,7 +189,7 @@ function startTick(app) {
         slider.disabled = maxTime <= 0 || !track;
         slider.max = Math.max(1, maxTime);
         slider.value = Math.min(currentTime, maxTime || 0);
-        slider.style.setProperty("--ear-radio-seek-pct", `${maxTime > 0 ? currentTime / maxTime * 100 : 0}%`);
+        slider.style.setProperty("--ear-radio-seek-pct", `${maxTime > 0 && Number.isFinite(currentTime) ? Math.max(0, Math.min(100, currentTime / maxTime * 100)) : 0}%`);
     }
     tickTimers.set(app.id, setTimeout(() => startTick(app), 250));
 }
@@ -195,7 +202,30 @@ function firstPositive(...values) {
     return values.find(value => Number.isFinite(value) && value > 0) ?? 0;
 }
 
+function probeDuration(path) {
+    if (durations.has(path)) return Promise.resolve(durations.get(path));
+    if (pendingDurations.has(path)) return pendingDurations.get(path);
+    const p = new Promise(resolve => {
+        const audio = new Audio();
+        audio.preload = "metadata";
+        const finish = duration => {
+            const safe = Number.isFinite(duration) && duration > 0 ? duration : 0;
+            durations.set(path, safe);
+            pendingDurations.delete(path);
+            audio.removeAttribute("src");
+            audio.load();
+            resolve(safe);
+        };
+        audio.addEventListener("loadedmetadata", () => finish(audio.duration), { once: true });
+        audio.addEventListener("error", () => finish(0), { once: true });
+        audio.src = path;
+    });
+    pendingDurations.set(path, p);
+    return p;
+}
+
 function measureDurations(section, doc) {
+    const queue = [];
     for (const row of section.querySelectorAll(".ear-radio-track")) {
         const cell = row.querySelector(".ear-radio-track-duration");
         const index = Number(row.dataset.index);
@@ -206,17 +236,18 @@ function measureDurations(section, doc) {
             continue;
         }
         cell.textContent = "…";
-        const audio = new Audio();
-        audio.preload = "metadata";
-        const finish = duration => {
-            durations.set(track.path, duration);
-            const target = section.querySelector(`.ear-radio-track[data-index="${index}"] .ear-radio-track-duration`);
-            if (target) target.textContent = duration ? formatTime(duration) : "--:--";
-            audio.removeAttribute("src");
-            audio.load();
-        };
-        audio.addEventListener("loadedmetadata", () => finish(Number.isFinite(audio.duration) ? audio.duration : 0), { once: true });
-        audio.addEventListener("error", () => finish(0), { once: true });
-        audio.src = track.path;
+        queue.push({ index, path: track.path });
     }
+    const CONCURRENCY = 4;
+    let cursor = 0;
+    const worker = async () => {
+        while (cursor < queue.length && section.isConnected) {
+            const item = queue[cursor++];
+            const duration = await probeDuration(item.path);
+            if (!section.isConnected) return;
+            const target = section.querySelector(`.ear-radio-track[data-index="${item.index}"] .ear-radio-track-duration`);
+            if (target) target.textContent = duration ? formatTime(duration) : "--:--";
+        }
+    };
+    for (let i = 0; i < Math.min(CONCURRENCY, queue.length); i++) worker();
 }

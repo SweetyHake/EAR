@@ -50,7 +50,7 @@
     border: none;
     color: var(--ear-accent);
     font-size: 14px;
-    cursor: pointer;
+    cursor: var(--cursor-pointer, pointer);
     padding: 0;
     margin: 0;
     width: 18px;
@@ -99,7 +99,7 @@
     color: var(--ear-text-dim);
     width: 16px;
     text-align: center;
-    cursor: pointer;
+    cursor: var(--cursor-pointer, pointer);
     flex-shrink: 0;
     transition: color 0.15s;
 }
@@ -116,7 +116,7 @@
     -webkit-appearance: none;
     appearance: none;
     outline: none;
-    cursor: pointer;
+    cursor: var(--cursor-pointer, pointer);
     border: none;
     border-radius: 2px;
     background: linear-gradient(
@@ -136,7 +136,7 @@
     background: var(--ear-thumb);
     border-radius: 50%;
     border: none;
-    cursor: pointer;
+    cursor: var(--cursor-pointer, pointer);
     box-shadow: 0 0 2px var(--ear-shadow);
 }
 
@@ -146,7 +146,7 @@
     background: var(--ear-thumb);
     border-radius: 50%;
     border: none;
-    cursor: pointer;
+    cursor: var(--cursor-pointer, pointer);
 }
 
 .ear-volume-slider::-moz-range-track {
@@ -169,7 +169,7 @@
     background: none;
     border: none;
     color: var(--ear-accent);
-    cursor: pointer;
+    cursor: var(--cursor-pointer, pointer);
     font-size: 14px;
     padding: 0 3px;
     margin-left: auto; /* <--- */
@@ -207,7 +207,7 @@
 
 .ear-time.right {
     text-align: right;
-    cursor: pointer;
+    cursor: var(--cursor-pointer, pointer);
     transition: color 0.15s;
 }
 
@@ -221,7 +221,7 @@
     background: var(--ear-track-bg);
     border-radius: 2px;
     position: relative;
-    cursor: pointer;
+    cursor: var(--cursor-pointer, pointer);
 }
 
 .ear-seek-fill {
@@ -242,7 +242,7 @@
     background: var(--ear-accent);
     border-radius: 50%;
     transform: translate(-50%, -50%);
-    cursor: grab;
+    cursor: var(--cursor-grab, grab);
     z-index: 1;
     box-shadow: 0 0 3px var(--ear-shadow);
     transition: transform 0.1s;
@@ -254,7 +254,7 @@
 
 .ear-seek-handle:active,
 .ear-seek-handle.ear-dragging {
-    cursor: grabbing;
+    cursor: var(--cursor-grab-down, grabbing);
     transform: translate(-50%, -50%) scale(1.4);
     transition: none;
 }
@@ -270,7 +270,7 @@
 .ear-transport-btn {
     background: none;
     border: none;
-    cursor: pointer;
+    cursor: var(--cursor-pointer, pointer);
     color: var(--ear-text-dim);
     font-size: 10px;
     padding: 1px;
@@ -436,7 +436,7 @@
 }
 
 .ear-player.ear-readonly .ear-seek-track {
-    cursor: default;
+    cursor: var(--cursor-default, default);
 }
 
 .ear-player.ear-readonly .ear-seek-track:hover .ear-seek-handle {
@@ -444,7 +444,7 @@
 }
 
 .ear-player.ear-readonly .ear-time.right {
-    cursor: pointer;
+    cursor: var(--cursor-pointer, pointer);
 }
 
 /* Preview button — 16×16 like the other small controls in .sound-controls. */
@@ -613,7 +613,7 @@ html body #sidebar #playlists .playlist .sound .sound-controls {
     margin: 0;
     padding: 0;
     appearance: none;
-    cursor: pointer;
+    cursor: var(--cursor-pointer, pointer);
     border: 0;
     border-radius: 999px;
     outline: none;
@@ -625,7 +625,7 @@ html body #sidebar #playlists .playlist .sound .sound-controls {
 }
 
 .ear-radio-seek:disabled {
-    cursor: default;
+    cursor: var(--cursor-default, default);
     opacity: 0.55;
 }
 

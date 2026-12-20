@@ -40,6 +40,16 @@ for (const hook of ["createPlaylist", "updatePlaylist", "deletePlaylist"]) {
     });
 }
 
+function tracksEqual(a, b) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+        if (a[i]?.id !== b[i]?.id || a[i]?.name !== b[i]?.name || a[i]?.path !== b[i]?.path || (a[i]?.start ?? 0) !== (b[i]?.start ?? 0)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 function schedulePlaylistSync(playlistId) {
     if (legacyRadioActive || !game.user.isGM || !playlistId) return;
     clearTimeout(playlistSyncTimers.get(playlistId));
@@ -53,6 +63,7 @@ function schedulePlaylistSync(playlistId) {
                 const current = radio.tracks?.[radio.index];
                 const index = tracks.findIndex(track => current?.id ? track.id === current.id : track.path === sound.path);
                 const path = index >= 0 ? tracks[index].path : sound.path;
+                if (path === sound.path && index === radio.index && tracksEqual(radio.tracks, tracks)) continue;
                 await sound.update({
                     path,
                     "flags.ag-radio.tracks": tracks,

@@ -38,7 +38,8 @@ export function getNextIndex(radio, direction = 1) {
         return next;
     }
     if (radio.mode === "repeat") return radio.index >= 0 ? radio.index : 0;
-    return ((radio.index ?? -1) + direction + count) % count;
+    const idx = Number.isInteger(radio.index) ? radio.index : -1;
+    return (((idx + direction) % count) + count) % count;
 }
 
 export async function playTrack(soundId, index) {
@@ -78,6 +79,7 @@ export async function radioSeek(placeable, offset) {
     const volume = clampRatio(sound.volume ?? 1);
     try {
         await sound.stop({ fade: 0 });
+        if (!placeable.document || placeable.destroyed) return;
         await sound.play({ offset: Math.max(0, offset), volume, fade: 250, loop: true });
         scheduleAdvance(placeable, getRadioFlags(placeable.document));
     } catch (error) {
@@ -226,6 +228,7 @@ export function patchAmbientSync() {
                 try {
                     const targetVolume = clampRatio(sound.volume ?? volume);
                     await sound.stop({ fade: 0 });
+                    if (!this.document || this.destroyed) return;
                     await sound.play({ offset, volume: targetVolume, fade: 250, loop: true });
                 } catch (error) { log.warn("Radio offset:", error.message); }
             }

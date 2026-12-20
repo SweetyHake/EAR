@@ -135,6 +135,7 @@ export function applyLocalVolume(ps, vol) {
     try {
         const sound = ps.sound;
         if (!sound) return;
+        vol = clampRatio(vol);
         if (sound.gainNode) {
             sound.gainNode.gain.value = vol;
             return;
@@ -160,7 +161,7 @@ export function getVolumeIcon(v) {
 }
 
 export function updateVolumeSliderFill(slider, value) {
-    slider.style.setProperty("--ear-vol-pct", (value * 100) + "%");
+    slider.style.setProperty("--ear-vol-pct", (clampRatio(value) * 100) + "%");
 }
 
 // ── Playlist helpers ────────────────────────────────────────────────────────
@@ -172,7 +173,7 @@ export function getPlaybackOrder(pl) {
         const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(pl), "playbackOrder");
         if (desc?.get) return desc.get.call(pl) || [];
     } catch (e) {}
-    return Array.from(pl.sounds.keys());
+    return pl.sounds ? Array.from(pl.sounds.keys()) : [];
 }
 
 export function getNextSoundFromOrder(pl, currentSoundId) {
@@ -226,7 +227,11 @@ export function previewSound(ps, volume) {
     audio.loop = false;
     audio.play().catch(e => log.warn("Preview play:", e.message));
 
-    audio.addEventListener("ended", () => { _activePreviews.delete(ps.id); });
+    const cleanup = () => {
+        if (_activePreviews.get(ps.id) === audio) _activePreviews.delete(ps.id);
+    };
+    audio.addEventListener("ended", cleanup, { once: true });
+    audio.addEventListener("error", cleanup, { once: true });
     _activePreviews.set(ps.id, audio);
     return audio;
 }
@@ -235,7 +240,7 @@ export function stopPreview(soundId) {
     const a = _activePreviews.get(soundId);
     if (a) {
         a.pause();
-        a.src = "";
+        a.removeAttribute("src");
         a.load();
         _activePreviews.delete(soundId);
     }
@@ -302,6 +307,10 @@ export async function analyzePlaylist(plId, onProgress) {
     return gains;
 }
 
+// Reuse a single lazy OfflineAudioContext for decoding to avoid hitting browser
+// AudioContext limits during batch playlist analysis.
+let _decodeCtx = null;
+
 /** Fetch + decode audio, return peak absolute sample value (0..1). */
 async function measurePeak(ps) {
     const src = ps.sound?.src || ps.path;
@@ -315,8 +324,12 @@ async function measurePeak(ps) {
     const arrayBuffer = await response.arrayBuffer();
 
     // Use offline context for fast decode (no playback)
-    const offlineCtx = new OfflineAudioContext(1, 2, 44100);
-    const audioBuffer = await offlineCtx.decodeAudioData(arrayBuffer);
+    _decodeCtx ??= new OfflineAudioContext(1, 2, 44100);
+    const audioBuffer = await _decodeCtx.decodeAudioData(arrayBuffer);
+    if (audioBuffer.numberOfChannels < 1) {
+        AUDIO_CACHE.set(src, 0);
+        return 0;
+    }
     const samples = audioBuffer.getChannelData(0);
 
     const peak = peakFromBuffer(samples);
@@ -343,7 +356,7 @@ export function applyNormalization(ps, baseVol) {
         const plId = ps.parent?.id;
         if (!plId) return;
         const gain = getNormGainsRaw()?.[plId]?.[ps.id];
-        if (!Number.isFinite(gain) || gain === 1) return;
+        if (!Number.isFinite(gain) || gain < 0 || gain === 1) return;
         const finalVol = clampRatio(baseVol * gain);
         applyLocalVolume(ps, finalVol);
     } catch (_) {}
@@ -351,7 +364,8 @@ export function applyNormalization(ps, baseVol) {
 
 export function getNormalizationGain(ps) {
     try {
-        return getNormGainsRaw()?.[ps.parent?.id]?.[ps.id] ?? 1;
+        const gain = getNormGainsRaw()?.[ps.parent?.id]?.[ps.id];
+        return Number.isFinite(gain) && gain >= 0 ? gain : 1;
     } catch (_) { return 1; }
 }
 
